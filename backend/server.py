@@ -515,6 +515,262 @@ async def upgrade_premium(current_user: dict = Depends(get_current_user)):
     
     return {"message": "Upgraded to Premium successfully!"}
 
+# ==================== ISLAMIC FEATURES ====================
+
+class WaliRequest(BaseModel):
+    wali_name: str
+    wali_email: str
+    wali_phone: str
+    relationship: str  # Father, Brother, Uncle, etc.
+
+class VerificationRequest(BaseModel):
+    selfie_photo: str  # base64
+
+@api_router.post("/wali/add")
+async def add_wali(wali_data: WaliRequest, current_user: dict = Depends(get_current_user)):
+    """Add a Wali (guardian) to the user's profile"""
+    wali_doc = {
+        "wali_id": f"wali_{uuid.uuid4().hex[:12]}",
+        "user_id": current_user["user_id"],
+        "name": wali_data.wali_name,
+        "email": wali_data.wali_email,
+        "phone": wali_data.wali_phone,
+        "relationship": wali_data.relationship,
+        "approved": False,
+        "created_at": datetime.utcnow().isoformat()
+    }
+    
+    await db.walis.insert_one(wali_doc)
+    
+    # Update user profile
+    await db.users.update_one(
+        {"user_id": current_user["user_id"]},
+        {"$set": {"has_wali": True, "wali_mode": "optional"}}
+    )
+    
+    return {"message": "Wali ajouté avec succès", "wali_id": wali_doc["wali_id"]}
+
+@api_router.get("/wali/info")
+async def get_wali_info(current_user: dict = Depends(get_current_user)):
+    """Get user's Wali information"""
+    wali = await db.walis.find_one(
+        {"user_id": current_user["user_id"]},
+        {"_id": 0}
+    )
+    
+    return {"wali": wali}
+
+@api_router.post("/verification/request")
+async def request_verification(verification: VerificationRequest, current_user: dict = Depends(get_current_user)):
+    """Request profile verification with selfie"""
+    verification_doc = {
+        "verification_id": f"verify_{uuid.uuid4().hex[:12]}",
+        "user_id": current_user["user_id"],
+        "selfie_photo": verification.selfie_photo,
+        "status": "pending",
+        "created_at": datetime.utcnow().isoformat()
+    }
+    
+    await db.verifications.insert_one(verification_doc)
+    
+    return {"message": "Demande de vérification soumise", "status": "pending"}
+
+@api_router.get("/marriage-guidance")
+async def get_marriage_guidance():
+    """Get Islamic marriage guidance articles"""
+    articles = [
+        {
+            "id": "1",
+            "title": "Les qualités à rechercher chez un(e) partenaire",
+            "summary": "Découvrez les qualités essentielles selon l'Islam",
+            "content": "Selon le Prophète Muhammad (paix soit sur lui), les meilleures qualités à rechercher sont : la religiosité, le bon caractère, la compatibilité familiale...",
+            "category": "guidance"
+        },
+        {
+            "id": "2",
+            "title": "Le rôle du Wali dans le mariage",
+            "summary": "Comprendre l'importance du tuteur matrimonial",
+            "content": "Le Wali joue un rôle crucial dans la protection et le conseil de la femme musulmane...",
+            "category": "guidance"
+        },
+        {
+            "id": "3",
+            "title": "Communication respectueuse avant le mariage",
+            "summary": "Comment échanger de manière appropriée",
+            "content": "Les échanges doivent rester respectueux, pudiques et orientés vers la connaissance mutuelle...",
+            "category": "communication"
+        }
+    ]
+    
+    return {"articles": articles}
+
+@api_router.post("/report-inappropriate")
+async def report_inappropriate_message(
+    match_id: str,
+    message_id: str,
+    reason: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Report inappropriate message"""
+    report_doc = {
+        "report_id": f"report_{uuid.uuid4().hex[:12]}",
+        "reporter_id": current_user["user_id"],
+        "match_id": match_id,
+        "message_id": message_id,
+        "reason": reason,
+        "type": "message",
+        "status": "pending",
+        "created_at": datetime.utcnow().isoformat()
+    }
+    
+    await db.message_reports.insert_one(report_doc)
+    
+    return {"message": "Message signalé avec succès"}
+
+# ==================== ADMIN ROUTES ====================
+
+class AdminAuth(BaseModel):
+    admin_key: str
+
+def verify_admin(admin_key: str):
+    # Simple admin key verification (in production, use proper auth)
+    ADMIN_KEY = os.environ.get("ADMIN_KEY", "admin-secret-key-change-me")
+    if admin_key != ADMIN_KEY:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    return True
+
+@api_router.post("/admin/login")
+async def admin_login(auth: AdminAuth):
+    verify_admin(auth.admin_key)
+    return {"message": "Admin authenticated", "admin": True}
+
+@api_router.get("/admin/stats")
+async def admin_stats(admin_key: str = Header(..., alias="admin_key")):
+    verify_admin(admin_key)
+    
+    total_users = await db.users.count_documents({})
+    verified_users = await db.users.count_documents({"verified": True})
+    premium_users = await db.users.count_documents({"is_premium": True})
+    total_matches = await db.matches.count_documents({})
+    total_messages = await db.messages.count_documents({})
+    pending_verifications = await db.verifications.count_documents({"status": "pending"})
+    pending_reports = await db.reports.count_documents({"status": "pending"})
+    
+    return {
+        "total_users": total_users,
+        "verified_users": verified_users,
+        "premium_users": premium_users,
+        "total_matches": total_matches,
+        "total_messages": total_messages,
+        "pending_verifications": pending_verifications,
+        "pending_reports": pending_reports
+    }
+
+@api_router.get("/admin/users")
+async def admin_list_users(
+    admin_key: str = Header(..., alias="admin_key"),
+    skip: int = 0,
+    limit: int = 50
+):
+    verify_admin(admin_key)
+    
+    users = await db.users.find(
+        {},
+        {"_id": 0, "password": 0}
+    ).skip(skip).limit(limit).to_list(limit)
+    
+    return {"users": users}
+
+@api_router.put("/admin/verify-user/{user_id}")
+async def admin_verify_user(user_id: str, admin_key: str = Header(..., alias="admin_key")):
+    verify_admin(admin_key)
+    
+    result = await db.users.update_one(
+        {"user_id": user_id},
+        {"$set": {"verified": True}}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return {"message": "User verified successfully"}
+
+@api_router.put("/admin/block-user/{user_id}")
+async def admin_block_user(user_id: str, admin_key: str = Header(..., alias="admin_key")):
+    verify_admin(admin_key)
+    
+    result = await db.users.update_one(
+        {"user_id": user_id},
+        {"$set": {"blocked": True}}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return {"message": "User blocked successfully"}
+
+@api_router.get("/admin/reports")
+async def admin_list_reports(admin_key: str = Header(..., alias="admin_key")):
+    verify_admin(admin_key)
+    
+    reports = await db.reports.find(
+        {"status": "pending"},
+        {"_id": 0}
+    ).to_list(100)
+    
+    return {"reports": reports}
+
+@api_router.put("/admin/resolve-report/{report_id}")
+async def admin_resolve_report(
+    report_id: str,
+    action: str,
+    admin_key: str = Header(..., alias="admin_key")
+):
+    verify_admin(admin_key)
+    
+    await db.reports.update_one(
+        {"report_id": report_id},
+        {"$set": {"status": "resolved", "action_taken": action, "resolved_at": datetime.utcnow().isoformat()}}
+    )
+    
+    return {"message": "Report resolved"}
+
+@api_router.get("/admin/verifications")
+async def admin_list_verifications(admin_key: str = Header(..., alias="admin_key")):
+    verify_admin(admin_key)
+    
+    verifications = await db.verifications.find(
+        {"status": "pending"},
+        {"_id": 0}
+    ).to_list(100)
+    
+    return {"verifications": verifications}
+
+@api_router.put("/admin/approve-verification/{verification_id}")
+async def admin_approve_verification(
+    verification_id: str,
+    approved: bool,
+    admin_key: str = Header(..., alias="admin_key")
+):
+    verify_admin(admin_key)
+    
+    verification = await db.verifications.find_one({"verification_id": verification_id})
+    if not verification:
+        raise HTTPException(status_code=404, detail="Verification not found")
+    
+    await db.verifications.update_one(
+        {"verification_id": verification_id},
+        {"$set": {"status": "approved" if approved else "rejected"}}
+    )
+    
+    if approved:
+        await db.users.update_one(
+            {"user_id": verification["user_id"]},
+            {"$set": {"verified": True}}
+        )
+    
+    return {"message": "Verification processed"}
+
 # ==================== HEALTH CHECK ====================
 
 @api_router.get("/health")
