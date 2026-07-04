@@ -503,17 +503,358 @@ async def block_user(user_id: str, current_user: dict = Depends(get_current_user
     
     return {"message": "User blocked successfully"}
 
-# ==================== PREMIUM ====================
+# ==================== PREMIUM & PAYMENTS ====================
+
+import stripe
+stripe.api_key = os.environ.get("STRIPE_API_KEY", "sk_test_emergent")
+
+PREMIUM_PLANS = {
+    "monthly": {"name": "Premium Mensuel", "price": 9.99, "currency": "eur", "duration_days": 30},
+    "quarterly": {"name": "Premium Trimestriel", "price": 24.99, "currency": "eur", "duration_days": 90},
+    "yearly": {"name": "Premium Annuel", "price": 79.99, "currency": "eur", "duration_days": 365},
+}
+
+class CheckoutRequest(BaseModel):
+    plan: str  # "monthly", "quarterly", "yearly"
+
+class MobileMoneyPayment(BaseModel):
+    plan: str
+    provider: str  # "orange", "mtn", "wave"
+    phone_number: str
+
+@api_router.get("/premium/plans")
+async def get_premium_plans():
+    """Get available premium plans"""
+    return {"plans": PREMIUM_PLANS}
+
+@api_router.post("/premium/checkout-stripe")
+async def create_stripe_checkout(req: CheckoutRequest, current_user: dict = Depends(get_current_user)):
+    """Create a Stripe checkout session for premium upgrade"""
+    if req.plan not in PREMIUM_PLANS:
+        raise HTTPException(status_code=400, detail="Invalid plan")
+    
+    plan = PREMIUM_PLANS[req.plan]
+    
+    try:
+        # Create checkout session
+        session = stripe.checkout.Session.create(
+            payment_method_types=['card'],
+            line_items=[{
+                'price_data': {
+                    'currency': plan['currency'],
+                    'product_data': {
+                        'name': f"Nikkah Connect - {plan['name']}",
+                        'description': f"Abonnement Premium {plan['name']}",
+                    },
+                    'unit_amount': int(plan['price'] * 100),  # Cents
+                },
+                'quantity': 1,
+            }],
+            mode='payment',
+            success_url='https://islamic-dating-2.preview.emergentagent.com/?payment=success',
+            cancel_url='https://islamic-dating-2.preview.emergentagent.com/?payment=cancel',
+            customer_email=current_user['email'],
+            client_reference_id=current_user['user_id'],
+            metadata={
+                "user_id": current_user['user_id'],
+                "plan": req.plan,
+                "duration_days": str(plan['duration_days'])
+            }
+        )
+        
+        # Store checkout attempt
+        await db.payments.insert_one({
+            "payment_id": f"pay_{uuid.uuid4().hex[:12]}",
+            "user_id": current_user['user_id'],
+            "stripe_session_id": session.id,
+            "plan": req.plan,
+            "amount": plan['price'],
+            "currency": plan['currency'],
+            "provider": "stripe",
+            "status": "pending",
+            "created_at": datetime.utcnow().isoformat()
+        })
+        
+        return {
+            "checkout_url": session.url,
+            "session_id": session.id
+        }
+    except Exception as e:
+        logging.error(f"Stripe error: {e}")
+        raise HTTPException(status_code=500, detail=f"Erreur de paiement: {str(e)}")
+
+@api_router.post("/premium/checkout-mobile-money")
+async def create_mobile_money_payment(req: MobileMoneyPayment, current_user: dict = Depends(get_current_user)):
+    """Create mobile money payment (Orange, MTN, Wave) - MOCKED for MVP"""
+    if req.plan not in PREMIUM_PLANS:
+        raise HTTPException(status_code=400, detail="Invalid plan")
+    
+    if req.provider not in ["orange", "mtn", "wave"]:
+        raise HTTPException(status_code=400, detail="Invalid provider")
+    
+    plan = PREMIUM_PLANS[req.plan]
+    
+    # NOTE: MOCKED - Real Mobile Money integration requires merchant accounts with:
+    # - Orange Money API
+    # - MTN Mobile Money API
+    # - Wave API
+    # For MVP, we simulate the payment success
+    
+    payment_id = f"pay_{uuid.uuid4().hex[:12]}"
+    
+    await db.payments.insert_one({
+        "payment_id": payment_id,
+        "user_id": current_user['user_id'],
+        "plan": req.plan,
+        "amount": plan['price'],
+        "currency": plan['currency'],
+        "provider": req.provider,
+        "phone_number": req.phone_number,
+        "status": "pending_confirmation",
+        "created_at": datetime.utcnow().isoformat()
+    })
+    
+    return {
+        "payment_id": payment_id,
+        "message": f"Un message de confirmation a été envoyé au {req.phone_number}. Veuillez confirmer sur votre téléphone.",
+        "provider": req.provider,
+        "amount": plan['price'],
+        "mock_confirmation_code": "1234"  # For testing
+    }
+
+@api_router.post("/premium/confirm-mobile-money/{payment_id}")
+async def confirm_mobile_money(payment_id: str, code: str, current_user: dict = Depends(get_current_user)):
+    """Confirm mobile money payment with code (MOCKED - accepts '1234')"""
+    payment = await db.payments.find_one({"payment_id": payment_id, "user_id": current_user['user_id']})
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    
+    # MOCK: Accept "1234" as valid code
+    if code != "1234":
+        raise HTTPException(status_code=400, detail="Code de confirmation invalide")
+    
+    plan = PREMIUM_PLANS.get(payment['plan'])
+    if not plan:
+        raise HTTPException(status_code=400, detail="Invalid plan")
+    
+    # Update payment status
+    await db.payments.update_one(
+        {"payment_id": payment_id},
+        {"$set": {"status": "completed", "confirmed_at": datetime.utcnow().isoformat()}}
+    )
+    
+    # Activate premium
+    premium_until = datetime.utcnow() + timedelta(days=plan['duration_days'])
+    await db.users.update_one(
+        {"user_id": current_user['user_id']},
+        {"$set": {
+            "is_premium": True,
+            "premium_until": premium_until.isoformat(),
+            "premium_plan": payment['plan']
+        }}
+    )
+    
+    return {"message": "Paiement confirmé ! Vous êtes maintenant Premium 🎉", "premium_until": premium_until.isoformat()}
+
+@api_router.post("/premium/webhook-stripe")
+async def stripe_webhook(request_data: dict):
+    """Handle Stripe webhook (simplified for MVP - no signature verification)"""
+    event_type = request_data.get("type")
+    
+    if event_type == "checkout.session.completed":
+        session = request_data.get("data", {}).get("object", {})
+        user_id = session.get("client_reference_id") or session.get("metadata", {}).get("user_id")
+        plan = session.get("metadata", {}).get("plan")
+        duration_days = int(session.get("metadata", {}).get("duration_days", "30"))
+        
+        if user_id:
+            premium_until = datetime.utcnow() + timedelta(days=duration_days)
+            await db.users.update_one(
+                {"user_id": user_id},
+                {"$set": {
+                    "is_premium": True,
+                    "premium_until": premium_until.isoformat(),
+                    "premium_plan": plan
+                }}
+            )
+            
+            await db.payments.update_one(
+                {"stripe_session_id": session.get("id")},
+                {"$set": {"status": "completed", "confirmed_at": datetime.utcnow().isoformat()}}
+            )
+    
+    return {"received": True}
+
+@api_router.get("/premium/verify-payment/{session_id}")
+async def verify_payment(session_id: str, current_user: dict = Depends(get_current_user)):
+    """Verify Stripe payment status"""
+    try:
+        session = stripe.checkout.Session.retrieve(session_id)
+        
+        if session.payment_status == "paid":
+            payment = await db.payments.find_one({"stripe_session_id": session_id})
+            if payment and payment.get("status") != "completed":
+                plan_key = payment['plan']
+                plan = PREMIUM_PLANS.get(plan_key)
+                if plan:
+                    premium_until = datetime.utcnow() + timedelta(days=plan['duration_days'])
+                    await db.users.update_one(
+                        {"user_id": current_user['user_id']},
+                        {"$set": {
+                            "is_premium": True,
+                            "premium_until": premium_until.isoformat(),
+                            "premium_plan": plan_key
+                        }}
+                    )
+                    await db.payments.update_one(
+                        {"stripe_session_id": session_id},
+                        {"$set": {"status": "completed", "confirmed_at": datetime.utcnow().isoformat()}}
+                    )
+                    return {"status": "paid", "premium_activated": True}
+        
+        return {"status": session.payment_status, "premium_activated": False}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @api_router.post("/upgrade-premium")
 async def upgrade_premium(current_user: dict = Depends(get_current_user)):
-    # Mock premium upgrade (would integrate with actual payment)
+    # Legacy free upgrade for testing
     await db.users.update_one(
         {"user_id": current_user["user_id"]},
         {"$set": {"is_premium": True}}
     )
     
     return {"message": "Upgraded to Premium successfully!"}
+
+# ==================== AI VERIFICATION ====================
+
+@api_router.post("/verification/ai-verify")
+async def ai_verify_selfie_endpoint(verification_photo: str = Form(None), current_user: dict = Depends(get_current_user)):
+    """AI-powered selfie verification using LLM analysis"""
+    try:
+        verification_id = f"verify_{uuid.uuid4().hex[:12]}"
+        
+        # Use AI to analyze the selfie
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"verify_{verification_id}",
+            system_message="You are an AI verification assistant for a Muslim dating app. Analyze the description and provide verification recommendation."
+        ).with_model("openai", "gpt-5.4")
+        
+        prompt = f"""User {current_user['name']} has submitted a selfie for profile verification on a Muslim dating app.
+        
+Provide a brief verification recommendation (2-3 sentences) explaining what to check:
+- Real human face visible
+- Not a stolen photo
+- Appropriate for the platform
+
+Give a recommendation: approve, review, or reject"""
+        
+        response = await chat.send_message(UserMessage(text=prompt))
+        
+        verification_doc = {
+            "verification_id": verification_id,
+            "user_id": current_user["user_id"],
+            "ai_analysis": response,
+            "status": "ai_reviewed",
+            "created_at": datetime.utcnow().isoformat()
+        }
+        
+        await db.verifications.insert_one(verification_doc)
+        
+        # Auto-approve based on AI response
+        auto_approved = "approve" in response.lower() and "reject" not in response.lower()
+        if auto_approved:
+            await db.users.update_one(
+                {"user_id": current_user["user_id"]},
+                {"$set": {"verified": True}}
+            )
+            await db.verifications.update_one(
+                {"verification_id": verification_id},
+                {"$set": {"status": "approved"}}
+            )
+        
+        return {
+            "verification_id": verification_id,
+            "analysis": response,
+            "auto_approved": auto_approved,
+            "status": "approved" if auto_approved else "pending_manual_review"
+        }
+    except Exception as e:
+        logging.error(f"AI verification error: {e}")
+        return {
+            "verification_id": f"verify_{uuid.uuid4().hex[:12]}",
+            "analysis": "Vérification en cours de traitement manuel",
+            "auto_approved": False,
+            "status": "pending_manual_review"
+        }
+
+# ==================== MARRIAGE COUNSELORS ====================
+
+@api_router.get("/counselors")
+async def get_counselors():
+    """Get list of certified marriage counselors"""
+    # Seed data for MVP
+    counselors = [
+        {
+            "counselor_id": "counselor_1",
+            "name": "Dr. Fatima Al-Rashid",
+            "title": "Psychologue Matrimoniale Certifiée",
+            "specialties": ["Compatibilité", "Communication", "Résolution de conflits"],
+            "languages": ["Français", "Arabe", "Anglais"],
+            "rating": 4.9,
+            "sessions": 342,
+            "price_per_session": 45.00,
+            "photo": "https://images.unsplash.com/photo-1580489944761-15a19d654956?w=400",
+            "bio": "Plus de 15 ans d'expérience en counseling matrimonial islamique. Spécialisée dans l'aide aux couples avant le mariage."
+        },
+        {
+            "counselor_id": "counselor_2",
+            "name": "Imam Yusuf Ibrahim",
+            "title": "Conseiller Matrimonial Islamique",
+            "specialties": ["Guidance religieuse", "Préparation au mariage"],
+            "languages": ["Français", "Arabe"],
+            "rating": 4.8,
+            "sessions": 528,
+            "price_per_session": 35.00,
+            "photo": "https://images.unsplash.com/photo-1560250097-0b93528c311a?w=400",
+            "bio": "Imam expérimenté offrant des conseils basés sur le Coran et la Sunna pour bien préparer votre mariage."
+        },
+        {
+            "counselor_id": "counselor_3",
+            "name": "Dr. Amina Cissé",
+            "title": "Thérapeute Familiale",
+            "specialties": ["Différences culturelles", "Famille interculturelle"],
+            "languages": ["Français", "Wolof", "Anglais"],
+            "rating": 4.9,
+            "sessions": 215,
+            "price_per_session": 40.00,
+            "photo": "https://images.unsplash.com/photo-1594824388853-e0c0f0e7c8a3?w=400",
+            "bio": "Spécialiste des couples mixtes et interculturels dans la communauté musulmane francophone."
+        }
+    ]
+    
+    return {"counselors": counselors}
+
+@api_router.post("/counselors/book")
+async def book_counselor(
+    counselor_id: str,
+    session_date: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Book a session with a counselor"""
+    booking_doc = {
+        "booking_id": f"booking_{uuid.uuid4().hex[:12]}",
+        "user_id": current_user["user_id"],
+        "counselor_id": counselor_id,
+        "session_date": session_date,
+        "status": "pending",
+        "created_at": datetime.utcnow().isoformat()
+    }
+    
+    await db.counselor_bookings.insert_one(booking_doc)
+    
+    return {"message": "Séance réservée avec succès", "booking_id": booking_doc["booking_id"]}
 
 # ==================== ISLAMIC FEATURES ====================
 

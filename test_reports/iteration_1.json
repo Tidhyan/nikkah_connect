@@ -1,0 +1,65 @@
+{
+  "summary": "Tested 7 NEW backend endpoints (Premium plans, Stripe checkout, Mobile Money end-to-end, AI verification, Counselors listing/booking). 13/14 pytest tests pass. Only Stripe checkout FAILS with HTTP 500: 'Invalid API Key provided: sk_test_****gent' because STRIPE_API_KEY is not configured in backend/.env and code falls back to placeholder 'sk_test_emergent'. All other new endpoints work correctly, including full mobile-money flow (create -> confirm code 1234 -> user upgraded to is_premium=true), AI verification via emergent LLM key, and counselor booking.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/premium/checkout-stripe",
+        "issue": "Returns HTTP 500 'Erreur de paiement: Invalid API Key provided: sk_test_****gent'. STRIPE_API_KEY env var is missing in /app/backend/.env, so server.py:509 falls back to placeholder 'sk_test_emergent' which Stripe rejects. Stripe integration is non-functional in preview environment.",
+        "priority": "CRITICAL"
+      }
+    ],
+    "minor": [
+      {
+        "endpoint": "POST /api/premium/checkout-stripe",
+        "issue": "Success/cancel URLs are hardcoded to 'https://islamic-dating-2.preview.emergentagent.com/' (server.py:554-555) instead of being read from env. Would break in other environments."
+      },
+      {
+        "endpoint": "POST /api/premium/webhook-stripe",
+        "issue": "No Stripe signature verification (server.py:659-686). Any unauthenticated caller can send a fake checkout.session.completed payload with a target user_id and grant premium. Documented as 'simplified for MVP' but must be fixed before production."
+      },
+      {
+        "endpoint": "POST /api/verification/ai-verify",
+        "issue": "Declared as multipart form with `verification_photo: str = Form(None)` (server.py:732) - it accepts a text field, not an actual image/file (UploadFile). The image isn't stored or analysed; only the user's name is sent to the LLM. Auto-approve heuristic 'approve' in response.lower() is brittle. Consider switching to UploadFile + real image analysis."
+      },
+      {
+        "endpoint": "POST /api/counselors/book",
+        "issue": "counselor_id and session_date are passed as query params (server.py:840-843), which is unusual for a POST and error-prone from mobile clients. No validation that counselor_id exists in the static list, and no validation/parsing of session_date (accepts any string)."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_new_features.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Fix Stripe integration: either add a valid STRIPE_API_KEY to /app/backend/.env (real Stripe test key sk_test_...) OR switch to emergentintegrations Payments module. Currently the hardcoded fallback 'sk_test_emergent' in server.py:509 is not a valid Stripe key and every checkout-stripe request returns 500.",
+    "Add Stripe webhook signature verification to /api/premium/webhook-stripe (currently anyone can grant premium via a crafted POST).",
+    "Move success_url/cancel_url in create_stripe_checkout to env vars (e.g., FRONTEND_URL) instead of hardcoding the preview domain.",
+    "For /api/verification/ai-verify, switch `verification_photo: str = Form(None)` to `verification_photo: UploadFile = File(...)` and pass the actual image to a vision-capable model, else the 'AI verification' is only analysing the user name.",
+    "For /api/counselors/book, use a JSON body (Pydantic model) instead of query params, validate counselor_id against the counselor list, and parse session_date as datetime.",
+    "Consider moving the static counselors list to MongoDB seed data so it can be managed without redeploying."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 1141 lines - should be split into routers (auth, premium, verification, counselors, admin, wali) for maintainability.",
+    "server.py:509 hardcodes fallback Stripe key; env should have no default so misconfig fails fast.",
+    "server.py:554-555 hardcodes preview URLs.",
+    "server.py:659 webhook has no signature verification - security issue.",
+    "server.py:766 AI auto-approval uses fragile substring match on LLM output."
+  ],
+  "updated_files": [
+    "/app/backend/tests/__init__.py (created)",
+    "/app/backend/tests/test_new_features.py (created)"
+  ],
+  "success_rate": {"backend": "92.8% (13/14)", "frontend": "not tested"},
+  "seed_data_creation": "None. Reused existing test users Aisha Rahman (user1) and Omar Hassan (user2) from /app/memory/test_credentials.md. Note: mobile-money e2e test upgraded Aisha's account to is_premium=true (persists in DB).",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Run: pytest /app/backend/tests/test_new_features.py -v. All tests except test_checkout_monthly_success pass. After main agent fixes STRIPE_API_KEY (add real Stripe test key to backend/.env OR migrate to emergentintegrations), re-run the failing test. Aisha Rahman is already premium after mobile-money e2e test; if you need to test upgrade flow again, use Omar Hassan or reset is_premium in DB.",
+  "rca_of_issue": "Stripe 500 root cause: In /app/backend/server.py:509, `stripe.api_key = os.environ.get('STRIPE_API_KEY', 'sk_test_emergent')`. /app/backend/.env does not define STRIPE_API_KEY, so the placeholder 'sk_test_emergent' is used. Stripe SDK rejects it because it's not a real key issued by Stripe. Reproduce: `curl -X POST https://islamic-dating-2.preview.emergentagent.com/api/premium/checkout-stripe -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' -d '{\"plan\":\"monthly\"}'` -> 500 'Invalid API Key provided: sk_test_****gent'. Mitigation: (a) add a real Stripe test key to /app/backend/.env under STRIPE_API_KEY and restart backend, OR (b) switch to Emergent's built-in payments integration (emergentintegrations) which uses EMERGENT_LLM_KEY-style credential; per Emergent conventions, ask user for STRIPE_API_KEY."
+}

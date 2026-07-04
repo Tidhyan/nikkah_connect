@@ -142,7 +142,7 @@ export default function Profile() {
             <Text style={styles.premiumText}>Profitez de tous les avantages</Text>
           </View>
         ) : (
-          <TouchableOpacity style={styles.upgradeCard}>
+          <TouchableOpacity style={styles.upgradeCard} onPress={() => router.push('/premium')}>
             <Ionicons name="star-outline" size={32} color="#10B981" />
             <Text style={styles.upgradeTitle}>Passer à Premium</Text>
             <Text style={styles.upgradeText}>Swipes illimités, voir qui vous a liké, et plus</Text>
@@ -159,9 +159,15 @@ export default function Profile() {
             <Ionicons name="chevron-forward" size={24} color="#6B7280" />
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.settingItem}>
+          <TouchableOpacity style={styles.settingItem} onPress={() => router.push('/verify-profile')}>
             <Ionicons name="shield-checkmark-outline" size={24} color="#10B981" />
             <Text style={styles.settingText}>Vérifier mon compte</Text>
+            <Ionicons name="chevron-forward" size={24} color="#6B7280" />
+          </TouchableOpacity>
+
+          <TouchableOpacity style={styles.settingItem} onPress={() => router.push('/counselors')}>
+            <Ionicons name="people-outline" size={24} color="#10B981" />
+            <Text style={styles.settingText}>Conseillers matrimoniaux</Text>
             <Ionicons name="chevron-forward" size={24} color="#6B7280" />
           </TouchableOpacity>
 
